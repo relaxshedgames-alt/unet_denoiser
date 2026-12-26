@@ -4,14 +4,26 @@ import numpy as np
 import soundfile as sf
 import librosa
 import tensorflow as tf
+from tensorflow.keras.initializers import GlorotUniform
 from fastapi import FastAPI, File, UploadFile, Header, HTTPException
 from fastapi.responses import StreamingResponse
 
 app = FastAPI()
 
-# Load trained model once on startup
+# Patch GlorotUniform to ignore 'input_axes' and 'output_axes' saved by newer Keras versions
+class CompatibleGlorotUniform(GlorotUniform):
+    def __init__(self, seed=None, **kwargs):
+        kwargs.pop("input_axes", None)
+        kwargs.pop("output_axes", None)
+        super().__init__(seed=seed)
+
+# Load trained model once on startup using custom_objects
 MODEL_PATH = "unet_denoiser.keras"
-model = tf.keras.models.load_model(MODEL_PATH)
+model = tf.keras.models.load_model(
+    MODEL_PATH,
+    custom_objects={"GlorotUniform": CompatibleGlorotUniform},
+    compile=False
+)
 
 API_SECRET = os.environ.get("API_SECRET", "your-secret-key")
 SR = 16000
@@ -48,7 +60,11 @@ def denoise_audio(audio_bytes: bytes) -> io.BytesIO:
         mask = model.predict(inp, verbose=0)[0, ..., 0]
         mask = np.transpose(mask, (1, 0)) # Back to (Freq=256, Time=256)
         
-        orig_chunk_mag = mag_256[:, i*256 : (i+1)*256] if i < num_chunks - 1 else np.pad(mag_256[:, i*256:], ((0,0),(0, pad_frames)))
+        orig_chunk_mag = (
+            mag_256[:, i*256 : (i+1)*256]
+            if i < num_chunks - 1
+            else np.pad(mag_256[:, i*256:], ((0, 0), (0, pad_frames)))
+        )
         clean_mag_chunks.append(orig_chunk_mag * mask)
         
     # 5. Reconstruct full spectrogram & invert STFT
@@ -63,6 +79,10 @@ def denoise_audio(audio_bytes: bytes) -> io.BytesIO:
     sf.write(output_buffer, clean_audio, SR, format='WAV')
     output_buffer.seek(0)
     return output_buffer
+
+@app.get("/")
+def health_check():
+    return {"status": "Denoiser API is running"}
 
 @app.post("/denoise")
 async def process_audio(
