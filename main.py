@@ -4,26 +4,52 @@ import numpy as np
 import soundfile as sf
 import librosa
 import tensorflow as tf
-from tensorflow.keras.initializers import GlorotUniform
+from tensorflow.keras import layers, models
 from fastapi import FastAPI, File, UploadFile, Header, HTTPException
 from fastapi.responses import StreamingResponse
 
 app = FastAPI()
 
-# Patch GlorotUniform to ignore 'input_axes' and 'output_axes' saved by newer Keras versions
-class CompatibleGlorotUniform(GlorotUniform):
-    def __init__(self, seed=None, **kwargs):
-        kwargs.pop("input_axes", None)
-        kwargs.pop("output_axes", None)
-        super().__init__(seed=seed)
+# 1. Build the exact U-Net architecture in code
+def build_unet_denoiser(input_shape=(256, 256, 1)):
+    inputs = layers.Input(shape=input_shape)
 
-# Load trained model once on startup using custom_objects
-MODEL_PATH = "unet_denoiser.keras"
-model = tf.keras.models.load_model(
-    MODEL_PATH,
-    custom_objects={"GlorotUniform": CompatibleGlorotUniform},
-    compile=False
-)
+    # Encoder
+    c1 = layers.Conv2D(32, (3, 3), activation='relu', padding='same')(inputs)
+    c1 = layers.BatchNormalization()(c1)
+    p1 = layers.MaxPooling2D((2, 2))(c1)
+
+    c2 = layers.Conv2D(64, (3, 3), activation='relu', padding='same')(p1)
+    c2 = layers.BatchNormalization()(c2)
+    p2 = layers.MaxPooling2D((2, 2))(c2)
+
+    c3 = layers.Conv2D(128, (3, 3), activation='relu', padding='same')(p2)
+    c3 = layers.BatchNormalization()(c3)
+    p3 = layers.MaxPooling2D((2, 2))(c3)
+
+    # Bottleneck
+    b = layers.Conv2D(256, (3, 3), activation='relu', padding='same')(p3)
+    b = layers.BatchNormalization()(b)
+
+    # Decoder
+    u3 = layers.UpSampling2D((2, 2))(b)
+    u3 = layers.Concatenate()([u3, c3])
+    c4 = layers.Conv2D(128, (3, 3), activation='relu', padding='same')(u3)
+
+    u2 = layers.UpSampling2D((2, 2))(c4)
+    u2 = layers.Concatenate()([u2, c2])
+    c5 = layers.Conv2D(64, (3, 3), activation='relu', padding='same')(u2)
+
+    u1 = layers.UpSampling2D((2, 2))(c5)
+    u1 = layers.Concatenate()([u1, c1])
+    c6 = layers.Conv2D(32, (3, 3), activation='relu', padding='same')(u1)
+
+    outputs = layers.Conv2D(1, (1, 1), activation='sigmoid', padding='same')(c6)
+    return models.Model(inputs, outputs)
+
+# 2. Initialize model and load numerical weights only
+model = build_unet_denoiser()
+model.load_weights("model.weights.h5")
 
 API_SECRET = os.environ.get("API_SECRET", "your-secret-key")
 SR = 16000
@@ -31,34 +57,28 @@ N_FFT = 512
 HOP_LENGTH = 128
 
 def denoise_audio(audio_bytes: bytes) -> io.BytesIO:
-    # 1. Load & resample audio to 16kHz mono
     audio, _ = librosa.load(io.BytesIO(audio_bytes), sr=SR, mono=True)
     
-    # 2. Compute STFT
     stft = librosa.stft(audio, n_fft=N_FFT, hop_length=HOP_LENGTH)
     mag = np.abs(stft)
     phase = np.angle(stft)
     
-    # Drop the 257th Nyquist bin to fit 256x256 U-Net shape
     mag_256 = mag[:256, :]
     log_mag = np.log1p(mag_256)
     
-    # 3. Pad time frames to a multiple of 256
     orig_frames = log_mag.shape[1]
     pad_frames = (256 - (orig_frames % 256)) % 256
     log_mag_padded = np.pad(log_mag, ((0, 0), (0, pad_frames)), mode='constant')
     
-    # 4. Process in chunks of 256 frames
     num_chunks = log_mag_padded.shape[1] // 256
     clean_mag_chunks = []
     
     for i in range(num_chunks):
         chunk = log_mag_padded[:, i*256 : (i+1)*256]
-        # Transpose to (Time=256, Freq=256) and add batch/channel dims
         inp = np.transpose(chunk, (1, 0))[np.newaxis, ..., np.newaxis]
         
         mask = model.predict(inp, verbose=0)[0, ..., 0]
-        mask = np.transpose(mask, (1, 0)) # Back to (Freq=256, Time=256)
+        mask = np.transpose(mask, (1, 0))
         
         orig_chunk_mag = (
             mag_256[:, i*256 : (i+1)*256]
@@ -67,14 +87,12 @@ def denoise_audio(audio_bytes: bytes) -> io.BytesIO:
         )
         clean_mag_chunks.append(orig_chunk_mag * mask)
         
-    # 5. Reconstruct full spectrogram & invert STFT
     clean_mag_256 = np.concatenate(clean_mag_chunks, axis=1)[:, :orig_frames]
     clean_mag_full = np.vstack([clean_mag_256, np.zeros((1, orig_frames))])
     
     clean_stft = clean_mag_full * np.exp(1j * phase)
     clean_audio = librosa.istft(clean_stft, hop_length=HOP_LENGTH, length=len(audio))
     
-    # 6. Export to WAV buffer
     output_buffer = io.BytesIO()
     sf.write(output_buffer, clean_audio, SR, format='WAV')
     output_buffer.seek(0)
